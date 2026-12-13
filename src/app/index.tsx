@@ -12,6 +12,12 @@ import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { setProximityScreenEnabled } from '../../modules/proximity-screen';
 import {
+  analyzeAudioFile,
+  ClassifiedSoundSegment,
+  isSoundClassifierAvailable,
+} from '../../modules/sound-classifier';
+import {
+  ActivityIndicator,
   Alert,
   FlatList,
   Pressable,
@@ -30,6 +36,9 @@ const RECORDING_OPTIONS = {
   isMeteringEnabled: true,
 };
 
+type SoundCategory = 'snore' | 'voice' | 'sound';
+type CategoryFilter = 'all' | 'snore' | 'voice';
+
 type SoundEvent = {
   id: string;
   timestampMs: number;
@@ -37,6 +46,9 @@ type SoundEvent = {
   offsetSec: number;
   durationSec: number;
   peakDb: number;
+  category?: SoundCategory;
+  confidence?: number;
+  rawLabel?: string;
 };
 
 type SleepSession = {
@@ -48,6 +60,8 @@ type SleepSession = {
   durationSec: number;
   audioUri: string | null;
   events: SoundEvent[];
+  analyzed?: boolean;
+  rawEventCount?: number;
 };
 
 type ActiveEvent = {
@@ -94,11 +108,38 @@ function buildEvent(ev: ActiveEvent, recordingStartMs: number): SoundEvent | nul
     offsetSec: Math.max(0, (ev.startMs - recordingStartMs) / 1000),
     durationSec: durationMs / 1000,
     peakDb: ev.peakDb,
+    category: 'sound',
   };
 }
 
+function buildClassifiedEvents(
+  segments: ClassifiedSoundSegment[],
+  startedAtMs: number
+): SoundEvent[] {
+  return segments.map((seg, idx) => {
+    const timestampMs = Math.round(startedAtMs + seg.offsetSec * 1000);
+    return {
+      id: `ai-${timestampMs}-${idx}`,
+      timestampMs,
+      timeLabel: formatHMS(timestampMs),
+      offsetSec: Math.max(0, seg.offsetSec),
+      durationSec: Math.max(0.5, seg.durationSec),
+      peakDb: 0,
+      category: seg.category,
+      confidence: seg.confidence,
+      rawLabel: seg.rawLabel,
+    };
+  });
+}
+
+function categoryLabel(cat?: SoundCategory): string {
+  if (cat === 'snore') return 'いびき';
+  if (cat === 'voice') return '声・有声音';
+  return '音量';
+}
+
 /** セッションの開始〜終了時刻（最低6時間分）の1時間ごとカウントを集計 */
-function buildHourlyBuckets(session: SleepSession) {
+function buildHourlyBuckets(session: SleepSession, events: SoundEvent[]) {
   const startHourDate = new Date(session.startedAtMs);
   startHourDate.setMinutes(0, 0, 0);
   const startHourMs = startHourDate.getTime();
@@ -116,7 +157,7 @@ function buildHourlyBuckets(session: SleepSession) {
     return { key: `${slotMs}`, label: `${hour}時`, count: 0 };
   });
 
-  for (const ev of session.events) {
+  for (const ev of events) {
     const idx = Math.floor((ev.timestampMs - startHourMs) / 3600000);
     if (idx >= 0 && idx < buckets.length) {
       buckets[idx].count += 1;
@@ -136,6 +177,10 @@ export default function HomeScreen() {
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [playingUri, setPlayingUri] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [analyzingSessionId, setAnalyzingSessionId] = useState<string | null>(null);
+  const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+
+  const soundClassifierAvailable = isSoundClassifierAvailable();
 
   const player = useAudioPlayer(playingUri ? { uri: playingUri } : null);
   const playerStatus = useAudioPlayerStatus(player);
@@ -143,6 +188,7 @@ export default function HomeScreen() {
   const activeEventRef = useRef<ActiveEvent | null>(null);
   const recordingStartMsRef = useRef<number>(0);
   const currentEventsRef = useRef<SoundEvent[]>([]);
+  const sessionsRef = useRef<SleepSession[]>([]);
 
   // 起動時に保存済みセッションを読み込み
   useEffect(() => {
@@ -151,6 +197,7 @@ export default function HomeScreen() {
         const raw = await AsyncStorage.getItem(STORAGE_KEY);
         if (raw) {
           const parsed: SleepSession[] = JSON.parse(raw);
+          sessionsRef.current = parsed;
           setSessions(parsed);
           if (parsed.length > 0) {
             setSelectedSessionId(parsed[0].id);
@@ -164,6 +211,7 @@ export default function HomeScreen() {
   }, []);
 
   const persistSessions = useCallback(async (next: SleepSession[]) => {
+    sessionsRef.current = next;
     setSessions(next);
     try {
       await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -171,6 +219,39 @@ export default function HomeScreen() {
       setErrorMsg('履歴の保存に失敗しました');
     }
   }, []);
+
+  const analyzeSessionAudio = useCallback(
+    async (session: SleepSession) => {
+      if (!session.audioUri || !soundClassifierAvailable) return;
+      setAnalyzingSessionId(session.id);
+      setErrorMsg(null);
+      try {
+        const segments = await analyzeAudioFile(session.audioUri);
+        if (segments === null) return;
+        const classifiedEvents = buildClassifiedEvents(segments, session.startedAtMs);
+        const updatedSessions = sessionsRef.current.map((s) =>
+          s.id === session.id
+            ? {
+                ...s,
+                events: classifiedEvents,
+                analyzed: true,
+                rawEventCount: s.rawEventCount ?? s.events.length,
+              }
+            : s
+        );
+        await persistSessions(updatedSessions);
+      } catch (e) {
+        setErrorMsg(
+          e instanceof Error
+            ? `音声解析に失敗しました: ${e.message}`
+            : '音声解析に失敗しました'
+        );
+      } finally {
+        setAnalyzingSessionId(null);
+      }
+    },
+    [persistSessions, soundClassifierAvailable]
+  );
 
   // 録音中のみ画面スリープを防止し、スマホを伏せたときは近接センサーで自動消灯する
   useEffect(() => {
@@ -251,12 +332,19 @@ export default function HomeScreen() {
           durationSec: Math.max(1, (endedAtMs - startedAtMs) / 1000),
           audioUri: recorder.uri ?? null,
           events: finalEvents,
+          analyzed: false,
+          rawEventCount: finalEvents.length,
         };
 
-        const nextSessions = [newSession, ...sessions];
+        const nextSessions = [newSession, ...sessionsRef.current];
         await persistSessions(nextSessions);
         setSelectedSessionId(newSession.id);
         setPlayingUri(newSession.audioUri);
+        setCategoryFilter('all');
+
+        if (soundClassifierAvailable && newSession.audioUri) {
+          void analyzeSessionAudio(newSession);
+        }
         return;
       }
 
@@ -294,16 +382,41 @@ export default function HomeScreen() {
     [sessions, selectedSessionId]
   );
 
-  const hourlyBuckets = useMemo(
-    () => (selectedSession ? buildHourlyBuckets(selectedSession) : []),
+  const selectedSnoreCount = useMemo(
+    () => selectedSession?.events.filter((e) => e.category === 'snore').length ?? 0,
     [selectedSession]
   );
+  const selectedVoiceCount = useMemo(
+    () => selectedSession?.events.filter((e) => e.category === 'voice').length ?? 0,
+    [selectedSession]
+  );
+
+  const filteredEvents = useMemo(() => {
+    if (!selectedSession) return [];
+    if (!selectedSession.analyzed || categoryFilter === 'all') {
+      return selectedSession.events;
+    }
+    return selectedSession.events.filter((e) => e.category === categoryFilter);
+  }, [selectedSession, categoryFilter]);
+
+  const hourlyBuckets = useMemo(
+    () => (selectedSession ? buildHourlyBuckets(selectedSession, filteredEvents) : []),
+    [selectedSession, filteredEvents]
+  );
   const maxBucketCount = Math.max(1, ...hourlyBuckets.map((b) => b.count));
+
+  const barColor =
+    categoryFilter === 'snore'
+      ? '#ef4444'
+      : categoryFilter === 'voice'
+        ? '#f59e0b'
+        : '#3b82f6';
 
   const selectSession = (session: SleepSession) => {
     if (playerStatus.playing) player.pause();
     setSelectedSessionId(session.id);
     setPlayingUri(session.audioUri);
+    setCategoryFilter('all');
   };
 
   const deleteSession = (id: string) => {
@@ -433,6 +546,13 @@ export default function HomeScreen() {
               </View>
             </View>
 
+            {analyzingSessionId !== null && (
+              <View style={styles.analyzingBanner}>
+                <ActivityIndicator size="small" color="#93c5fd" />
+                <Text style={styles.analyzingText}>AIでいびき・有声音を解析中...</Text>
+              </View>
+            )}
+
             {errorMsg && <Text style={styles.error}>{errorMsg}</Text>}
 
             {/* 開始・停止ボタン */}
@@ -440,7 +560,9 @@ export default function HomeScreen() {
               style={[
                 styles.mainButton,
                 recState.isRecording ? styles.stopButton : styles.startButton,
+                analyzingSessionId !== null && !recState.isRecording && styles.disabledButton,
               ]}
+              disabled={analyzingSessionId !== null && !recState.isRecording}
               onPress={toggleRecording}
             >
               <Text style={styles.mainButtonText}>
@@ -457,7 +579,7 @@ export default function HomeScreen() {
               ListEmptyComponent={
                 <Text style={styles.emptyText}>
                   計測中にスマホを伏せると自動で画面が消灯します。{'\n'}
-                  計測を止めると「履歴・グラフ」タブに自動保存されます。
+                  計測を止めると自動保存され、iOS実機ではいびき・有声音を自動分類します。
                 </Text>
               }
               renderItem={({ item }) => (
@@ -486,9 +608,51 @@ export default function HomeScreen() {
                         {selectedSession.dateLabel} ({selectedSession.rangeLabel})
                       </Text>
                       <Text style={styles.highlightCount}>
-                        計 {selectedSession.events.length} 回
+                        計 {filteredEvents.length} 回
                       </Text>
                     </View>
+
+                    {analyzingSessionId === selectedSession.id && (
+                      <View style={styles.analyzingBanner}>
+                        <ActivityIndicator size="small" color="#93c5fd" />
+                        <Text style={styles.analyzingText}>AIでいびき・有声音を解析中...</Text>
+                      </View>
+                    )}
+
+                    {selectedSession.analyzed && (
+                      <>
+                        <Text style={styles.aiSummaryText}>
+                          AI分類済: いびき {selectedSnoreCount}回 / 声・有声音 {selectedVoiceCount}回
+                        </Text>
+                        <View style={styles.filterRow}>
+                          {(
+                            [
+                              { key: 'all', label: `すべて (${selectedSession.events.length})` },
+                              { key: 'snore', label: `いびき (${selectedSnoreCount})` },
+                              { key: 'voice', label: `声・有声音 (${selectedVoiceCount})` },
+                            ] as const
+                          ).map((opt) => (
+                            <Pressable
+                              key={opt.key}
+                              style={[
+                                styles.filterBtn,
+                                categoryFilter === opt.key && styles.filterBtnActive,
+                              ]}
+                              onPress={() => setCategoryFilter(opt.key)}
+                            >
+                              <Text
+                                style={[
+                                  styles.filterText,
+                                  categoryFilter === opt.key && styles.filterTextActive,
+                                ]}
+                              >
+                                {opt.label}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      </>
+                    )}
 
                     <ScrollView
                       horizontal
@@ -506,7 +670,10 @@ export default function HomeScreen() {
                               <View
                                 style={[
                                   styles.barFill,
-                                  { height: `${b.count > 0 ? Math.max(10, heightPct) : 0}%` },
+                                  {
+                                    height: `${b.count > 0 ? Math.max(10, heightPct) : 0}%`,
+                                    backgroundColor: barColor,
+                                  },
                                 ]}
                               />
                             </View>
@@ -527,26 +694,70 @@ export default function HomeScreen() {
                         <Text style={styles.playerTime}>
                           {formatSec(playerStatus.currentTime)} / {formatSec(playerStatus.duration)}
                         </Text>
+                        {soundClassifierAvailable && (
+                          <Pressable
+                            style={[
+                              styles.reanalyzeBtn,
+                              analyzingSessionId !== null && styles.disabledButton,
+                            ]}
+                            disabled={analyzingSessionId !== null}
+                            onPress={() => void analyzeSessionAudio(selectedSession)}
+                          >
+                            <Text style={styles.reanalyzeBtnText}>
+                              {analyzingSessionId === selectedSession.id
+                                ? '解析中...'
+                                : selectedSession.analyzed
+                                  ? 'AI再解析'
+                                  : 'AI解析'}
+                            </Text>
+                          </Pressable>
+                        )}
                       </View>
                     )}
 
                     {/* その記録の検知イベント（タップで再生） */}
-                    {selectedSession.events.length > 0 && (
+                    {filteredEvents.length > 0 ? (
                       <View style={{ gap: 6, marginTop: 6 }}>
-                        <Text style={styles.subLabel}>検知一覧（タップで1秒前から再生）</Text>
-                        {selectedSession.events.slice(0, 15).map((ev) => (
+                        <Text style={styles.subLabel}>
+                          検知一覧（タップで1秒前から再生{filteredEvents.length > 50 ? `・先頭50件表示` : ''}）
+                        </Text>
+                        {filteredEvents.slice(0, 50).map((ev) => (
                           <Pressable
                             key={ev.id}
                             style={styles.subEventRow}
                             onPress={() => playFromEvent(selectedSession.audioUri, ev.offsetSec)}
                           >
-                            <Text style={styles.eventTime}>{ev.timeLabel}</Text>
+                            <View style={styles.eventLeft}>
+                              <View
+                                style={[
+                                  styles.catBadge,
+                                  ev.category === 'snore'
+                                    ? styles.catSnore
+                                    : ev.category === 'voice'
+                                      ? styles.catVoice
+                                      : styles.catSound,
+                                ]}
+                              >
+                                <Text style={styles.catBadgeText}>
+                                  {categoryLabel(ev.category)}
+                                </Text>
+                              </View>
+                              <Text style={styles.eventTime}>{ev.timeLabel}</Text>
+                            </View>
                             <Text style={styles.eventMeta}>
-                              {ev.durationSec.toFixed(1)}秒 / {ev.peakDb.toFixed(1)} dB
+                              {ev.confidence != null
+                                ? `${ev.durationSec.toFixed(1)}秒 / 信頼度 ${Math.round(ev.confidence * 100)}%`
+                                : `${ev.durationSec.toFixed(1)}秒 / ${ev.peakDb.toFixed(1)} dB`}
                             </Text>
                           </Pressable>
                         ))}
                       </View>
+                    ) : (
+                      selectedSession.analyzed && (
+                        <Text style={styles.emptyText}>
+                          該当するいびき・有声音は検出されませんでした。
+                        </Text>
+                      )
                     )}
                   </View>
                 )}
@@ -555,6 +766,8 @@ export default function HomeScreen() {
                 <Text style={styles.sectionTitle}>保存済みの記録</Text>
                 {sessions.map((s) => {
                   const isSelected = selectedSession?.id === s.id;
+                  const snoreCnt = s.events.filter((e) => e.category === 'snore').length;
+                  const voiceCnt = s.events.filter((e) => e.category === 'voice').length;
                   return (
                     <Pressable
                       key={s.id}
@@ -566,7 +779,9 @@ export default function HomeScreen() {
                           {s.dateLabel}  {s.rangeLabel}
                         </Text>
                         <Text style={styles.eventMeta}>
-                          検知 {s.events.length}回 / 計測 {formatSec(s.durationSec)}
+                          {s.analyzed
+                            ? `いびき ${snoreCnt}回 / 声 ${voiceCnt}回 / 計測 ${formatSec(s.durationSec)}`
+                            : `検知 ${s.events.length}回 / 計測 ${formatSec(s.durationSec)}`}
                         </Text>
                       </View>
                       <Pressable onPress={() => deleteSession(s.id)} style={styles.delBtn}>
@@ -709,4 +924,41 @@ const styles = StyleSheet.create({
   sessionRowActive: { borderColor: '#3b82f6' },
   delBtn: { backgroundColor: '#374151', paddingHorizontal: 10, paddingVertical: 6, borderRadius: 6 },
   delBtnText: { color: '#fca5a5', fontSize: 12, fontWeight: '600' },
+  analyzingBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    backgroundColor: '#1e3a8a',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+  },
+  analyzingText: { color: '#dbeafe', fontSize: 13, fontWeight: '600' },
+  disabledButton: { opacity: 0.5 },
+  aiSummaryText: { fontSize: 12, color: '#93c5fd', fontWeight: '600' },
+  filterRow: { flexDirection: 'row', gap: 6 },
+  filterBtn: {
+    flex: 1,
+    backgroundColor: '#374151',
+    paddingVertical: 6,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  filterBtnActive: { backgroundColor: '#3b82f6' },
+  filterText: { color: '#d1d5db', fontSize: 11, fontWeight: '600' },
+  filterTextActive: { color: '#ffffff' },
+  reanalyzeBtn: {
+    backgroundColor: '#1d4ed8',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  reanalyzeBtnText: { color: '#ffffff', fontSize: 12, fontWeight: '700' },
+  eventLeft: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  catBadge: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6 },
+  catSnore: { backgroundColor: '#ef4444' },
+  catVoice: { backgroundColor: '#d97706' },
+  catSound: { backgroundColor: '#4b5563' },
+  catBadgeText: { color: '#ffffff', fontSize: 11, fontWeight: '700' },
 });

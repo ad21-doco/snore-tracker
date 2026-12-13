@@ -1,0 +1,7 @@
+{
+  "name": "sound-classifier",
+  "version": "1.0.0",
+  "description": "iOS SoundAnalysis file classifier module for snore-tracker",
+  "main": "index.ts",
+  "private": true
+}

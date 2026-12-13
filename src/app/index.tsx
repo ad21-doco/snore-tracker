@@ -10,6 +10,7 @@ import {
 } from 'expo-audio';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { setProximityScreenEnabled } from '../../modules/proximity-screen';
 import {
   Alert,
   FlatList,
@@ -171,15 +172,18 @@ export default function HomeScreen() {
     }
   }, []);
 
-  // 録音中のみ画面スリープを防止（JSの音量監視が停止するのを防ぐ）
+  // 録音中のみ画面スリープを防止し、スマホを伏せたときは近接センサーで自動消灯する
   useEffect(() => {
     if (recState.isRecording) {
       activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => {});
+      setProximityScreenEnabled(true).catch(() => {});
     } else {
       deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => {});
+      setProximityScreenEnabled(false).catch(() => {});
     }
     return () => {
       deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => {});
+      setProximityScreenEnabled(false).catch(() => {});
     };
   }, [recState.isRecording]);
 
@@ -452,6 +456,7 @@ export default function HomeScreen() {
               style={styles.list}
               ListEmptyComponent={
                 <Text style={styles.emptyText}>
+                  計測中にスマホを伏せると自動で画面が消灯します。{'\n'}
                   計測を止めると「履歴・グラフ」タブに自動保存されます。
                 </Text>
               }

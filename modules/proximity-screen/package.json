@@ -1,0 +1,7 @@
+{
+  "name": "proximity-screen",
+  "version": "1.0.0",
+  "description": "iOS proximity sensor screen auto-off module for snore-tracker",
+  "main": "index.ts",
+  "private": true
+}

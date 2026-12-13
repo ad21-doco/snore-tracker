@@ -8,6 +8,7 @@ import {
   useAudioRecorder,
   useAudioRecorderState,
 } from 'expo-audio';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -21,6 +22,7 @@ import {
 } from 'react-native';
 
 const STORAGE_KEY = 'snore_tracker_sessions_v1';
+const KEEP_AWAKE_TAG = 'snore-tracker-recording';
 
 const RECORDING_OPTIONS = {
   ...RecordingPresets.LOW_QUALITY,
@@ -169,6 +171,18 @@ export default function HomeScreen() {
     }
   }, []);
 
+  // 録音中のみ画面スリープを防止（JSの音量監視が停止するのを防ぐ）
+  useEffect(() => {
+    if (recState.isRecording) {
+      activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => {});
+    } else {
+      deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => {});
+    }
+    return () => {
+      deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => {});
+    };
+  }, [recState.isRecording]);
+
   // 録音中のリアルタイム音量監視
   useEffect(() => {
     if (!recState.isRecording) return;
@@ -204,9 +218,10 @@ export default function HomeScreen() {
       if (recState.isRecording) {
         await recorder.stop();
         await setAudioModeAsync({
-          allowsRecording: true,
+          allowsRecording: false,
           playsInSilentMode: true,
-          shouldPlayInBackground: true,
+          shouldPlayInBackground: false,
+          allowsBackgroundRecording: false,
         });
 
         // 停止時点で進行中のイベントがあれば確定
@@ -251,7 +266,12 @@ export default function HomeScreen() {
         return;
       }
 
-      await setAudioModeAsync({ allowsRecording: true, playsInSilentMode: true });
+      await setAudioModeAsync({
+        allowsRecording: true,
+        playsInSilentMode: true,
+        shouldPlayInBackground: true,
+        allowsBackgroundRecording: true,
+      });
 
       currentEventsRef.current = [];
       setCurrentEvents([]);

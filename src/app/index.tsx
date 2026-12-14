@@ -161,7 +161,13 @@ function buildHourlyBuckets(session: SleepSession, events: SoundEvent[]) {
   const buckets = Array.from({ length: spanHours }, (_, i) => {
     const slotMs = startHourMs + i * 3600000;
     const hour = new Date(slotMs).getHours();
-    return { key: `${slotMs}`, label: `${hour}時`, count: 0 };
+    return {
+      key: `${slotMs}`,
+      label: `${hour}時`,
+      startMs: slotMs,
+      endMs: slotMs + 3600000,
+      count: 0,
+    };
   });
 
   for (const ev of events) {
@@ -301,6 +307,7 @@ export default function HomeScreen() {
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
   const [isTogglingRecording, setIsTogglingRecording] = useState(false);
   const [visibleEventLimit, setVisibleEventLimit] = useState(50);
+  const [selectedBucketKey, setSelectedBucketKey] = useState<string | null>(null);
 
   const soundClassifierAvailable = isSoundClassifierAvailable();
 
@@ -491,6 +498,7 @@ export default function HomeScreen() {
         setSelectedSessionId(newSession.id);
         setPlayingUri(newSession.audioUri);
         setCategoryFilter('all');
+        setSelectedBucketKey(null);
         setVisibleEventLimit(50);
 
         if (soundClassifierAvailable && newSession.audioUri) {
@@ -574,6 +582,18 @@ export default function HomeScreen() {
   );
   const maxBucketCount = Math.max(1, ...hourlyBuckets.map((b) => b.count));
 
+  const selectedBucket = useMemo(
+    () => hourlyBuckets.find((b) => b.key === selectedBucketKey) ?? null,
+    [hourlyBuckets, selectedBucketKey]
+  );
+
+  const displayedEvents = useMemo(() => {
+    if (!selectedBucket) return filteredEvents;
+    return filteredEvents.filter(
+      (ev) => ev.timestampMs >= selectedBucket.startMs && ev.timestampMs < selectedBucket.endMs
+    );
+  }, [filteredEvents, selectedBucket]);
+
   const barColor =
     categoryFilter === 'snore'
       ? '#ef4444'
@@ -607,6 +627,7 @@ export default function HomeScreen() {
     setSelectedSessionId(session.id);
     setPlayingUri(resolveRecordingUri(session));
     setCategoryFilter('all');
+    setSelectedBucketKey(null);
     setVisibleEventLimit(50);
   };
 
@@ -638,6 +659,7 @@ export default function HomeScreen() {
             setSelectedSessionId(nextSelected?.id ?? null);
             setPlayingUri(nextSelected ? resolveRecordingUri(nextSelected) : null);
             setCategoryFilter('all');
+            setSelectedBucketKey(null);
             setVisibleEventLimit(50);
           }
         },
@@ -900,9 +922,22 @@ export default function HomeScreen() {
                     >
                       {hourlyBuckets.map((b) => {
                         const heightPct = (b.count / maxBucketCount) * 100;
+                        const isSelected = selectedBucket?.key === b.key;
+                        const isDimmed = selectedBucket !== null && !isSelected;
                         return (
-                          <View key={b.key} style={styles.barCol}>
-                            <Text style={styles.barCount}>
+                          <Pressable
+                            key={b.key}
+                            style={[
+                              styles.barCol,
+                              isSelected && styles.barColSelected,
+                              isDimmed && styles.barColDimmed,
+                            ]}
+                            onPress={() => {
+                              setSelectedBucketKey((prev) => (prev === b.key ? null : b.key));
+                              setVisibleEventLimit(50);
+                            }}
+                          >
+                            <Text style={[styles.barCount, isSelected && styles.barCountSelected]}>
                               {b.count > 0 ? b.count : ''}
                             </Text>
                             <View style={styles.barTrack}>
@@ -916,11 +951,36 @@ export default function HomeScreen() {
                                 ]}
                               />
                             </View>
-                            <Text style={styles.barLabel}>{b.label}</Text>
-                          </View>
+                            <Text style={[styles.barLabel, isSelected && styles.barLabelSelected]}>
+                              {b.label}
+                            </Text>
+                          </Pressable>
                         );
                       })}
                     </ScrollView>
+
+                    <View style={styles.chartHintRow}>
+                      {selectedBucket ? (
+                        <>
+                          <Text style={styles.chartHintText}>
+                            {selectedBucket.label}台を表示中（{displayedEvents.length}件）
+                          </Text>
+                          <Pressable
+                            style={styles.clearHourBtn}
+                            onPress={() => {
+                              setSelectedBucketKey(null);
+                              setVisibleEventLimit(50);
+                            }}
+                          >
+                            <Text style={styles.clearHourBtnText}>すべて表示</Text>
+                          </Pressable>
+                        </>
+                      ) : (
+                        <Text style={styles.chartHintText}>
+                          棒グラフをタップすると時間帯で絞り込めます
+                        </Text>
+                      )}
+                    </View>
 
                     {/* 再生バー */}
                     {selectedSession.audioUri && (
@@ -955,12 +1015,14 @@ export default function HomeScreen() {
                     )}
 
                     {/* その記録の検知イベント（タップで再生） */}
-                    {filteredEvents.length > 0 ? (
+                    {displayedEvents.length > 0 ? (
                       <View style={{ gap: 6, marginTop: 6 }}>
                         <Text style={styles.subLabel}>
-                          検知一覧（タップで1秒前から再生・全 {filteredEvents.length} 件）
+                          {selectedBucket
+                            ? `${selectedBucket.label}台の検知一覧（タップで1秒前から再生・${displayedEvents.length} 件）`
+                            : `検知一覧（タップで1秒前から再生・全 ${displayedEvents.length} 件）`}
                         </Text>
-                        {filteredEvents.slice(0, visibleEventLimit).map((ev) => (
+                        {displayedEvents.slice(0, visibleEventLimit).map((ev) => (
                           <Pressable
                             key={ev.id}
                             style={styles.subEventRow}
@@ -992,17 +1054,21 @@ export default function HomeScreen() {
                             </Text>
                           </Pressable>
                         ))}
-                        {filteredEvents.length > visibleEventLimit && (
+                        {displayedEvents.length > visibleEventLimit && (
                           <Pressable
                             style={styles.loadMoreBtn}
                             onPress={() => setVisibleEventLimit((n) => n + 50)}
                           >
                             <Text style={styles.loadMoreBtnText}>
-                              さらに表示（残り {filteredEvents.length - visibleEventLimit} 件）
+                              さらに表示（残り {displayedEvents.length - visibleEventLimit} 件）
                             </Text>
                           </Pressable>
                         )}
                       </View>
+                    ) : selectedBucket ? (
+                      <Text style={styles.emptyText}>
+                        {selectedBucket.label}台の検知はありません。
+                      </Text>
                     ) : (
                       selectedSession.analyzed && (
                         <Text style={styles.emptyText}>
@@ -1137,8 +1203,22 @@ const styles = StyleSheet.create({
   eventTime: { fontSize: 14, fontWeight: '700', color: '#ffffff', fontVariant: ['tabular-nums'] },
   eventMeta: { fontSize: 12, color: '#d1d5db', fontVariant: ['tabular-nums'] },
   chartRow: { flexDirection: 'row', alignItems: 'flex-end', gap: 10, paddingVertical: 6 },
-  barCol: { alignItems: 'center', width: 38, gap: 4 },
+  barCol: {
+    alignItems: 'center',
+    width: 40,
+    gap: 4,
+    paddingVertical: 4,
+    borderRadius: 8,
+    borderWidth: 1.5,
+    borderColor: 'transparent',
+  },
+  barColSelected: {
+    backgroundColor: '#1e3a8a',
+    borderColor: '#60a5fa',
+  },
+  barColDimmed: { opacity: 0.45 },
   barCount: { fontSize: 11, color: '#93c5fd', height: 14, fontWeight: '700' },
+  barCountSelected: { color: '#ffffff' },
   barTrack: {
     width: 22,
     height: 100,
@@ -1149,6 +1229,21 @@ const styles = StyleSheet.create({
   },
   barFill: { width: '100%', backgroundColor: '#3b82f6', borderRadius: 6 },
   barLabel: { fontSize: 11, color: '#9ca3af' },
+  barLabelSelected: { color: '#ffffff', fontWeight: '700' },
+  chartHintRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    minHeight: 24,
+  },
+  chartHintText: { fontSize: 12, color: '#9ca3af' },
+  clearHourBtn: {
+    backgroundColor: '#374151',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  clearHourBtnText: { color: '#e5e7eb', fontSize: 11, fontWeight: '600' },
   playerBox: {
     flexDirection: 'row',
     justifyContent: 'space-between',

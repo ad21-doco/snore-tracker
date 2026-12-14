@@ -4,40 +4,47 @@ import UIKit
 #endif
 
 public final class ProximityScreenModule: Module {
+  // メインスレッド専用で読み書きし、スレッド間のデータ競合を防ぐ
   private var shouldEnable = false
 
   public func definition() -> ModuleDefinition {
     Name("ProximityScreen")
 
-    AsyncFunction("setEnabled") { (enabled: Bool) -> Bool in
-      self.shouldEnable = enabled
-      self.applyProximityMonitoring(enabled)
-      return true
+    AsyncFunction("setEnabled") { (enabled: Bool, promise: Promise) in
+      DispatchQueue.main.async {
+        self.shouldEnable = enabled
+        self.applyProximityMonitoringOnMain(enabled)
+        promise.resolve(true)
+      }
     }
 
     OnAppEntersForeground {
-      if self.shouldEnable {
-        self.applyProximityMonitoring(true)
+      DispatchQueue.main.async {
+        if self.shouldEnable {
+          self.applyProximityMonitoringOnMain(true)
+        }
       }
     }
 
     OnAppEntersBackground {
-      if self.shouldEnable {
-        self.applyProximityMonitoring(false)
+      DispatchQueue.main.async {
+        if self.shouldEnable {
+          self.applyProximityMonitoringOnMain(false)
+        }
       }
     }
 
     OnDestroy {
-      self.shouldEnable = false
-      self.applyProximityMonitoring(false)
+      DispatchQueue.main.async {
+        self.shouldEnable = false
+        self.applyProximityMonitoringOnMain(false)
+      }
     }
   }
 
-  private func applyProximityMonitoring(_ enabled: Bool) {
+  private func applyProximityMonitoringOnMain(_ enabled: Bool) {
     #if os(iOS)
-    DispatchQueue.main.async {
-      UIDevice.current.isProximityMonitoringEnabled = enabled
-    }
+    UIDevice.current.isProximityMonitoringEnabled = enabled
     #endif
   }
 }

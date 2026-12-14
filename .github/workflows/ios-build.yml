@@ -3,6 +3,9 @@ name: Build Unsigned iOS IPA
 on:
   workflow_dispatch: # GitHub画面のボタンから手動実行する設定（無料枠の節約）
 
+permissions:
+  contents: read
+
 jobs:
   build-ios:
     runs-on: macos-latest
@@ -17,7 +20,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci
 
       - name: Prebuild iOS native project
         run: npx expo prebuild --platform ios --clean

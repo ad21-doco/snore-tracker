@@ -16,7 +16,7 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
-  s.frameworks     = 'SoundAnalysis', 'AVFoundation', 'CoreMedia'
+  s.frameworks     = 'SoundAnalysis', 'AVFoundation', 'CoreMedia', 'UIKit'
 
   s.source_files = "**/*.{h,m,swift}"
   s.pod_target_xcconfig = {

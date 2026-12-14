@@ -21,12 +21,18 @@ import {
   Alert,
   FlatList,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import {
+  deleteRecordingFile,
+  persistRecordingFile,
+  recordingFileExists,
+  resolveRecordingUri,
+} from '../utils/recording-storage';
 
 const STORAGE_KEY = 'snore_tracker_sessions_v1';
 const KEEP_AWAKE_TAG = 'snore-tracker-recording';
@@ -59,6 +65,7 @@ type SleepSession = {
   endedAtMs: number;
   durationSec: number;
   audioUri: string | null;
+  audioFileName?: string | null;
   events: SoundEvent[];
   analyzed?: boolean;
   rawEventCount?: number;
@@ -166,6 +173,119 @@ function buildHourlyBuckets(session: SleepSession, events: SoundEvent[]) {
   return buckets;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function normalizeCategory(value: unknown): SoundCategory {
+  if (value === 'snore' || value === 'voice' || value === 'sound') {
+    return value;
+  }
+  return 'sound';
+}
+
+/** AsyncStorage から読み込んだ保存データを検証・正規化し、破損データによるクラッシュを防ぐ */
+function sanitizeLoadedSessions(raw: unknown): SleepSession[] {
+  if (!Array.isArray(raw)) return [];
+
+  const result: SleepSession[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === 'string' && item.id.length > 0 ? item.id : null;
+    const startedAtMs =
+      typeof item.startedAtMs === 'number' && Number.isFinite(item.startedAtMs)
+        ? item.startedAtMs
+        : null;
+    const endedAtMs =
+      typeof item.endedAtMs === 'number' && Number.isFinite(item.endedAtMs)
+        ? item.endedAtMs
+        : null;
+    if (!id || startedAtMs === null || endedAtMs === null) continue;
+
+    const audioFileName =
+      typeof item.audioFileName === 'string' && item.audioFileName.length > 0
+        ? item.audioFileName
+        : null;
+    const rawAudioUri =
+      typeof item.audioUri === 'string' && item.audioUri.length > 0 ? item.audioUri : null;
+    const resolvedUri = resolveRecordingUri({ audioFileName, audioUri: rawAudioUri });
+
+    const events: SoundEvent[] = [];
+    if (Array.isArray(item.events)) {
+      for (const ev of item.events) {
+        if (!isRecord(ev)) continue;
+        const evId = typeof ev.id === 'string' && ev.id.length > 0 ? ev.id : null;
+        const timestampMs =
+          typeof ev.timestampMs === 'number' && Number.isFinite(ev.timestampMs)
+            ? ev.timestampMs
+            : null;
+        if (!evId || timestampMs === null) continue;
+
+        const offsetSec =
+          typeof ev.offsetSec === 'number' && Number.isFinite(ev.offsetSec)
+            ? Math.max(0, ev.offsetSec)
+            : Math.max(0, (timestampMs - startedAtMs) / 1000);
+        const durationSec =
+          typeof ev.durationSec === 'number' && Number.isFinite(ev.durationSec)
+            ? Math.max(0.1, ev.durationSec)
+            : 0.5;
+        const peakDb =
+          typeof ev.peakDb === 'number' && Number.isFinite(ev.peakDb) ? ev.peakDb : 0;
+        const confidence =
+          typeof ev.confidence === 'number' && Number.isFinite(ev.confidence)
+            ? ev.confidence
+            : undefined;
+        const rawLabel = typeof ev.rawLabel === 'string' ? ev.rawLabel : undefined;
+
+        events.push({
+          id: evId,
+          timestampMs,
+          timeLabel:
+            typeof ev.timeLabel === 'string' && ev.timeLabel.length > 0
+              ? ev.timeLabel
+              : formatHMS(timestampMs),
+          offsetSec,
+          durationSec,
+          peakDb,
+          category: normalizeCategory(ev.category),
+          ...(confidence !== undefined ? { confidence } : {}),
+          ...(rawLabel !== undefined ? { rawLabel } : {}),
+        });
+      }
+    }
+
+    const durationSec =
+      typeof item.durationSec === 'number' && Number.isFinite(item.durationSec)
+        ? Math.max(1, item.durationSec)
+        : Math.max(1, (endedAtMs - startedAtMs) / 1000);
+
+    result.push({
+      id,
+      dateLabel:
+        typeof item.dateLabel === 'string' && item.dateLabel.length > 0
+          ? item.dateLabel
+          : formatDate(startedAtMs),
+      rangeLabel:
+        typeof item.rangeLabel === 'string' && item.rangeLabel.length > 0
+          ? item.rangeLabel
+          : `${formatHM(startedAtMs)}〜${formatHM(endedAtMs)}`,
+      startedAtMs,
+      endedAtMs,
+      durationSec,
+      audioUri: resolvedUri,
+      audioFileName,
+      events,
+      analyzed: typeof item.analyzed === 'boolean' ? item.analyzed : false,
+      rawEventCount:
+        typeof item.rawEventCount === 'number' && Number.isFinite(item.rawEventCount)
+          ? item.rawEventCount
+          : events.length,
+    });
+  }
+
+  return result;
+}
+
 export default function HomeScreen() {
   const recorder = useAudioRecorder(RECORDING_OPTIONS);
   const recState = useAudioRecorderState(recorder, 100);
@@ -179,6 +299,8 @@ export default function HomeScreen() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [analyzingSessionId, setAnalyzingSessionId] = useState<string | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>('all');
+  const [isTogglingRecording, setIsTogglingRecording] = useState(false);
+  const [visibleEventLimit, setVisibleEventLimit] = useState(50);
 
   const soundClassifierAvailable = isSoundClassifierAvailable();
 
@@ -189,6 +311,13 @@ export default function HomeScreen() {
   const recordingStartMsRef = useRef<number>(0);
   const currentEventsRef = useRef<SoundEvent[]>([]);
   const sessionsRef = useRef<SleepSession[]>([]);
+  const selectedSessionIdRef = useRef<string | null>(null);
+  const isTogglingRecordingRef = useRef(false);
+  const pendingSeekRef = useRef<{ uri: string; sec: number } | null>(null);
+
+  useEffect(() => {
+    selectedSessionIdRef.current = selectedSessionId;
+  }, [selectedSessionId]);
 
   // 起動時に保存済みセッションを読み込み
   useEffect(() => {
@@ -196,12 +325,13 @@ export default function HomeScreen() {
       try {
         const raw = await AsyncStorage.getItem(STORAGE_KEY);
         if (raw) {
-          const parsed: SleepSession[] = JSON.parse(raw);
+          const parsed = sanitizeLoadedSessions(JSON.parse(raw));
           sessionsRef.current = parsed;
           setSessions(parsed);
           if (parsed.length > 0) {
+            selectedSessionIdRef.current = parsed[0].id;
             setSelectedSessionId(parsed[0].id);
-            setPlayingUri(parsed[0].audioUri);
+            setPlayingUri(resolveRecordingUri(parsed[0]));
           }
         }
       } catch {
@@ -222,17 +352,26 @@ export default function HomeScreen() {
 
   const analyzeSessionAudio = useCallback(
     async (session: SleepSession) => {
-      if (!session.audioUri || !soundClassifierAvailable) return;
+      if (!soundClassifierAvailable) return;
+      const resolvedUri = resolveRecordingUri(session);
+      if (!resolvedUri || !recordingFileExists(resolvedUri)) {
+        setErrorMsg('録音ファイルが見つかりません');
+        return;
+      }
       setAnalyzingSessionId(session.id);
       setErrorMsg(null);
       try {
-        const segments = await analyzeAudioFile(session.audioUri);
+        const segments = await analyzeAudioFile(resolvedUri);
         if (segments === null) return;
+        // 解析完了前にセッションが削除されていた場合は上書きしない
+        if (!sessionsRef.current.some((s) => s.id === session.id)) return;
+
         const classifiedEvents = buildClassifiedEvents(segments, session.startedAtMs);
         const updatedSessions = sessionsRef.current.map((s) =>
           s.id === session.id
             ? {
                 ...s,
+                audioUri: resolvedUri,
                 events: classifiedEvents,
                 analyzed: true,
                 rawEventCount: s.rawEventCount ?? s.events.length,
@@ -298,7 +437,12 @@ export default function HomeScreen() {
   }, [recState.isRecording, recState.metering, recState.durationMillis, threshold]);
 
   const toggleRecording = async () => {
+    if (isTogglingRecordingRef.current) return;
+    isTogglingRecordingRef.current = true;
+    setIsTogglingRecording(true);
     setErrorMsg(null);
+    let audioModeActivated = false;
+
     try {
       if (recState.isRecording) {
         await recorder.stop();
@@ -323,14 +467,18 @@ export default function HomeScreen() {
 
         const endedAtMs = Date.now();
         const startedAtMs = recordingStartMsRef.current || endedAtMs;
+        const sessionId = `${startedAtMs}`;
+        const persisted = await persistRecordingFile(recorder.uri ?? null, sessionId);
+
         const newSession: SleepSession = {
-          id: `${startedAtMs}`,
+          id: sessionId,
           dateLabel: formatDate(startedAtMs),
           rangeLabel: `${formatHM(startedAtMs)}〜${formatHM(endedAtMs)}`,
           startedAtMs,
           endedAtMs,
           durationSec: Math.max(1, (endedAtMs - startedAtMs) / 1000),
-          audioUri: recorder.uri ?? null,
+          audioUri: persisted.audioUri,
+          audioFileName: persisted.audioFileName,
           events: finalEvents,
           analyzed: false,
           rawEventCount: finalEvents.length,
@@ -338,9 +486,12 @@ export default function HomeScreen() {
 
         const nextSessions = [newSession, ...sessionsRef.current];
         await persistSessions(nextSessions);
+        pendingSeekRef.current = null;
+        selectedSessionIdRef.current = newSession.id;
         setSelectedSessionId(newSession.id);
         setPlayingUri(newSession.audioUri);
         setCategoryFilter('all');
+        setVisibleEventLimit(50);
 
         if (soundClassifierAvailable && newSession.audioUri) {
           void analyzeSessionAudio(newSession);
@@ -349,7 +500,11 @@ export default function HomeScreen() {
       }
 
       if (playerStatus.playing) {
-        player.pause();
+        try {
+          player.pause();
+        } catch {
+          // 再生停止失敗は無視して録音開始へ進む
+        }
       }
 
       const { granted } = await requestRecordingPermissionsAsync();
@@ -364,6 +519,7 @@ export default function HomeScreen() {
         shouldPlayInBackground: true,
         allowsBackgroundRecording: true,
       });
+      audioModeActivated = true;
 
       currentEventsRef.current = [];
       setCurrentEvents([]);
@@ -373,7 +529,18 @@ export default function HomeScreen() {
       recordingStartMsRef.current = Date.now();
       recorder.record();
     } catch (e) {
+      if (audioModeActivated) {
+        await setAudioModeAsync({
+          allowsRecording: false,
+          playsInSilentMode: true,
+          shouldPlayInBackground: false,
+          allowsBackgroundRecording: false,
+        }).catch(() => {});
+      }
       setErrorMsg(e instanceof Error ? e.message : '録音に失敗しました');
+    } finally {
+      isTogglingRecordingRef.current = false;
+      setIsTogglingRecording(false);
     }
   };
 
@@ -393,10 +560,12 @@ export default function HomeScreen() {
 
   const filteredEvents = useMemo(() => {
     if (!selectedSession) return [];
-    if (!selectedSession.analyzed || categoryFilter === 'all') {
-      return selectedSession.events;
-    }
-    return selectedSession.events.filter((e) => e.category === categoryFilter);
+    const base =
+      !selectedSession.analyzed || categoryFilter === 'all'
+        ? selectedSession.events
+        : selectedSession.events.filter((e) => e.category === categoryFilter);
+    // 未解析・解析済みにかかわらず履歴画面では時系列順（昇順）に統一
+    return [...base].sort((a, b) => a.timestampMs - b.timestampMs);
   }, [selectedSession, categoryFilter]);
 
   const hourlyBuckets = useMemo(
@@ -412,25 +581,64 @@ export default function HomeScreen() {
         ? '#f59e0b'
         : '#3b82f6';
 
+  // ソース切替後のロード完了を待ってから保留中のシーク・再生を実行する
+  useEffect(() => {
+    const pending = pendingSeekRef.current;
+    if (!pending || pending.uri !== playingUri || !playerStatus.isLoaded) return;
+    pendingSeekRef.current = null;
+    (async () => {
+      try {
+        await player.seekTo(pending.sec);
+        player.play();
+      } catch {
+        setErrorMsg('音声の再生に失敗しました');
+      }
+    })();
+  }, [playingUri, player, playerStatus.isLoaded]);
+
   const selectSession = (session: SleepSession) => {
-    if (playerStatus.playing) player.pause();
+    try {
+      if (playerStatus.playing) player.pause();
+    } catch {
+      // 再生停止時の例外は無視
+    }
+    pendingSeekRef.current = null;
+    selectedSessionIdRef.current = session.id;
     setSelectedSessionId(session.id);
-    setPlayingUri(session.audioUri);
+    setPlayingUri(resolveRecordingUri(session));
     setCategoryFilter('all');
+    setVisibleEventLimit(50);
   };
 
   const deleteSession = (id: string) => {
-    Alert.alert('記録を削除', 'この日の記録を削除しますか？', [
+    Alert.alert('記録を削除', 'この日の記録と録音データを削除しますか？', [
       { text: 'キャンセル', style: 'cancel' },
       {
         text: '削除',
         style: 'destructive',
         onPress: async () => {
-          const next = sessions.filter((s) => s.id !== id);
+          const target = sessionsRef.current.find((s) => s.id === id);
+          if (selectedSessionIdRef.current === id) {
+            try {
+              if (playerStatus.playing) player.pause();
+            } catch {
+              // 再生停止時の例外は無視
+            }
+            pendingSeekRef.current = null;
+          }
+          if (target) {
+            deleteRecordingFile(target);
+          }
+
+          const next = sessionsRef.current.filter((s) => s.id !== id);
           await persistSessions(next);
-          if (selectedSessionId === id) {
-            setSelectedSessionId(next[0]?.id ?? null);
-            setPlayingUri(next[0]?.audioUri ?? null);
+          if (selectedSessionIdRef.current === id) {
+            const nextSelected = next[0] ?? null;
+            selectedSessionIdRef.current = nextSelected?.id ?? null;
+            setSelectedSessionId(nextSelected?.id ?? null);
+            setPlayingUri(nextSelected ? resolveRecordingUri(nextSelected) : null);
+            setCategoryFilter('all');
+            setVisibleEventLimit(50);
           }
         },
       },
@@ -439,26 +647,49 @@ export default function HomeScreen() {
 
   const togglePlayAll = async () => {
     if (!playingUri) return;
-    if (playerStatus.playing) {
-      player.pause();
+    if (!recordingFileExists(playingUri)) {
+      setErrorMsg('録音ファイルが見つかりません');
       return;
     }
-    if (
-      playerStatus.didJustFinish ||
-      (playerStatus.duration > 0 && playerStatus.currentTime >= playerStatus.duration - 0.2)
-    ) {
-      await player.seekTo(0);
+    setErrorMsg(null);
+    try {
+      if (playerStatus.playing) {
+        player.pause();
+        return;
+      }
+      if (
+        playerStatus.didJustFinish ||
+        (playerStatus.duration > 0 && playerStatus.currentTime >= playerStatus.duration - 0.2)
+      ) {
+        await player.seekTo(0);
+      }
+      player.play();
+    } catch {
+      setErrorMsg('音声の再生に失敗しました');
     }
-    player.play();
   };
 
   const playFromEvent = async (audioUri: string | null, offsetSec: number) => {
     if (!audioUri || recState.isRecording) return;
-    if (playingUri !== audioUri) {
-      setPlayingUri(audioUri);
+    if (!recordingFileExists(audioUri)) {
+      setErrorMsg('録音ファイルが見つかりません');
+      return;
     }
-    await player.seekTo(Math.max(0, offsetSec - 1));
-    player.play();
+    setErrorMsg(null);
+    const targetSec = Math.max(0, offsetSec - 1);
+    if (playingUri !== audioUri || !playerStatus.isLoaded) {
+      pendingSeekRef.current = { uri: audioUri, sec: targetSec };
+      if (playingUri !== audioUri) {
+        setPlayingUri(audioUri);
+      }
+      return;
+    }
+    try {
+      await player.seekTo(targetSec);
+      player.play();
+    } catch {
+      setErrorMsg('音声の再生に失敗しました');
+    }
   };
 
   const db = typeof recState.metering === 'number' ? recState.metering : -60;
@@ -560,9 +791,14 @@ export default function HomeScreen() {
               style={[
                 styles.mainButton,
                 recState.isRecording ? styles.stopButton : styles.startButton,
-                analyzingSessionId !== null && !recState.isRecording && styles.disabledButton,
+                (isTogglingRecording ||
+                  (analyzingSessionId !== null && !recState.isRecording)) &&
+                  styles.disabledButton,
               ]}
-              disabled={analyzingSessionId !== null && !recState.isRecording}
+              disabled={
+                isTogglingRecording ||
+                (analyzingSessionId !== null && !recState.isRecording)
+              }
               onPress={toggleRecording}
             >
               <Text style={styles.mainButtonText}>
@@ -638,7 +874,10 @@ export default function HomeScreen() {
                                 styles.filterBtn,
                                 categoryFilter === opt.key && styles.filterBtnActive,
                               ]}
-                              onPress={() => setCategoryFilter(opt.key)}
+                              onPress={() => {
+                                setCategoryFilter(opt.key);
+                                setVisibleEventLimit(50);
+                              }}
                             >
                               <Text
                                 style={[
@@ -719,13 +958,15 @@ export default function HomeScreen() {
                     {filteredEvents.length > 0 ? (
                       <View style={{ gap: 6, marginTop: 6 }}>
                         <Text style={styles.subLabel}>
-                          検知一覧（タップで1秒前から再生{filteredEvents.length > 50 ? `・先頭50件表示` : ''}）
+                          検知一覧（タップで1秒前から再生・全 {filteredEvents.length} 件）
                         </Text>
-                        {filteredEvents.slice(0, 50).map((ev) => (
+                        {filteredEvents.slice(0, visibleEventLimit).map((ev) => (
                           <Pressable
                             key={ev.id}
                             style={styles.subEventRow}
-                            onPress={() => playFromEvent(selectedSession.audioUri, ev.offsetSec)}
+                            onPress={() =>
+                              playFromEvent(resolveRecordingUri(selectedSession), ev.offsetSec)
+                            }
                           >
                             <View style={styles.eventLeft}>
                               <View
@@ -751,6 +992,16 @@ export default function HomeScreen() {
                             </Text>
                           </Pressable>
                         ))}
+                        {filteredEvents.length > visibleEventLimit && (
+                          <Pressable
+                            style={styles.loadMoreBtn}
+                            onPress={() => setVisibleEventLimit((n) => n + 50)}
+                          >
+                            <Text style={styles.loadMoreBtnText}>
+                              さらに表示（残り {filteredEvents.length - visibleEventLimit} 件）
+                            </Text>
+                          </Pressable>
+                        )}
                       </View>
                     ) : (
                       selectedSession.analyzed && (
@@ -961,4 +1212,12 @@ const styles = StyleSheet.create({
   catVoice: { backgroundColor: '#d97706' },
   catSound: { backgroundColor: '#4b5563' },
   catBadgeText: { color: '#ffffff', fontSize: 11, fontWeight: '700' },
+  loadMoreBtn: {
+    backgroundColor: '#374151',
+    paddingVertical: 10,
+    borderRadius: 8,
+    alignItems: 'center',
+    marginTop: 4,
+  },
+  loadMoreBtnText: { color: '#e5e7eb', fontSize: 13, fontWeight: '600' },
 });
